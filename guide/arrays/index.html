@@ -10,6 +10,7 @@
 <meta name="description" content="Documentation for Lance, an open lakehouse format for Multimodal AI">
 
 <link rel="canonical" href="https://lance.org/guide/arrays/">
+
 <link rel="icon" href="../../logo/logo.png">
 <link rel="stylesheet" href="../../assets/tokens.css">
 <link rel="stylesheet" href="../../assets/site.css">
@@ -227,7 +228,7 @@ when you're reading them from disk or embedding them into HTML.</p>
 <code>lance.arrow.ImageURIArray</code>. This will read the referenced images into memory.
 It can also be created by calling <code>lance.arrow.ImageArray.from_array</code> and passing
 it an array of encoded images already read into <code>pyarrow.BinaryArray</code> or by
-calling <code>lance.arrow.ImageTensorArray.to_encoded</code>.</p>
+calling <code>lance.arrow.FixedShapeImageTensorArray.to_encoded</code>.</p>
 <p>A <code>lance.arrow.EncodedImageArray.to_tensor</code> method is provided to decode
 encoded images and return them as <code>lance.arrow.FixedShapeImageTensorArray</code>, from
 which they can be converted to numpy arrays.
@@ -247,7 +248,7 @@ decoder is available an exception will be raised.</p>
 </span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>    <span class="kn">from</span><span class="w"> </span><span class="nn">PIL</span><span class="w"> </span><span class="kn">import</span> <span class="n">Image</span>
 </span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a>
 </span><span id="__span-5-12"><a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a>    <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span>
-</span><span id="__span-5-13"><a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a>        <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">Image</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">io</span><span class="o">.</span><span class="n">BytesIO</span><span class="p">(</span><span class="n">img</span><span class="o">.</span><span class="n">as_py</span><span class="p">())))</span> <span class="k">for</span> <span class="n">img</span> <span class="ow">in</span> <span class="n">images</span><span class="o">.</span><span class="n">storage</span>
+</span><span id="__span-5-13"><a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a>        <span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">Image</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">io</span><span class="o">.</span><span class="n">BytesIO</span><span class="p">(</span><span class="n">img</span><span class="o">.</span><span class="n">as_py</span><span class="p">())))</span> <span class="k">for</span> <span class="n">img</span> <span class="ow">in</span> <span class="n">images</span><span class="p">]</span>
 </span><span id="__span-5-14"><a id="__codelineno-5-14" name="__codelineno-5-14" href="#__codelineno-5-14"></a>    <span class="p">)</span>
 </span><span id="__span-5-15"><a id="__codelineno-5-15" name="__codelineno-5-15" href="#__codelineno-5-15"></a>
 </span><span id="__span-5-16"><a id="__codelineno-5-16" name="__codelineno-5-16" href="#__codelineno-5-16"></a><span class="nb">print</span><span class="p">(</span><span class="n">encoded_images</span><span class="o">.</span><span class="n">to_tensor</span><span class="p">(</span><span class="n">pillow_decoder</span><span class="p">))</span>
