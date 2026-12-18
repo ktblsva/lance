@@ -558,10 +558,16 @@ async fn assigned_scalar_live_rows(#[values(false, true)] stable_row_ids: bool) 
     assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), expected);
 }
 
+#[rstest]
 #[tokio::test]
-async fn assigned_scalar_omitted_overlapping_contributor() {
-    let pinned = assigned_scalar_fixture(false).await;
+async fn assigned_scalar_omitted_overlapping_contributor(
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let pinned = assigned_scalar_fixture(stable_row_ids).await;
     let mut ds = pinned.as_ref().clone();
+    // Drop a matching row before compaction so stable IDs and physical offsets
+    // diverge and both the scan and take must exclude the deleted match.
+    ds.delete("id = 1").await.unwrap();
     // Disjoint committed source segments become contributors to one destination
     // through the existing deferred-remap compaction path.
     compact_files(
@@ -596,6 +602,151 @@ async fn assigned_scalar_omitted_overlapping_contributor() {
     .await
     .unwrap();
     assert_assigned_unknown(&ds, &scope, &result);
+
+    let assigned = committed.iter().map(|index| index.uuid).collect::<Vec<_>>();
+    let (bounds, coverage) = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        bounds.is_exact(),
+        "complete compaction assignment must evaluate"
+    );
+    assert_eq!(coverage, scope);
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+
+    let mut oracle = ds.scan();
+    oracle
+        .filter("grp = 1")
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .with_row_id()
+        .use_scalar_index(false);
+    let expected = oracle.try_into_batch().await.unwrap();
+    let addresses = expected[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    let mut sorted = addresses.clone();
+    sorted.sort_unstable();
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), sorted);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), sorted);
+    assert_eq!(expected.num_rows(), 1);
+    assert_eq!(
+        expected["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values(),
+        &[5]
+    );
+    let projection = ds
+        .empty_projection()
+        .with_row_id()
+        .union_column("id", OnMissing::Error)
+        .unwrap();
+    assert!(can_take_physical(&ds, &projection));
+    let materialized = take_physical(
+        &ds,
+        TakeSelection::RowAddresses(&addresses),
+        &projection,
+        false,
+        TakeOptions::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("matching live rows must materialize");
+    assert_eq!(materialized.num_rows(), expected.num_rows());
+    assert_eq!(materialized["id"], expected["id"]);
+    assert_eq!(materialized[ROW_ID], expected[ROW_ID]);
+    assigned_transport_round_trip(&bounds, &coverage);
+}
+
+#[tokio::test]
+async fn assigned_scalar_does_not_load_unassigned_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let mut ds = Dataset::write(batch_reader(vector_batch(0, 4, 2)), uri, None)
+        .await
+        .unwrap();
+    ds.create_index(
+        &["grp"],
+        IndexType::BTree,
+        Some("grp_idx".into()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    ds.append(batch_reader(vector_batch(4, 4, 2)), None)
+        .await
+        .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let segments = ds.load_indices_by_name("grp_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    assert!(segments.iter().all(|index| index.index_details.is_some()));
+    let assigned = segments
+        .iter()
+        .find(|index| index.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap()
+        .uuid;
+    let unassigned = segments
+        .iter()
+        .find(|index| index.uuid != assigned)
+        .unwrap()
+        .uuid;
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(unassigned.to_string()))
+        .await
+        .unwrap();
+    // Reopen to avoid satisfying payload reads from the writer's index cache.
+    let ds = Arc::new(Dataset::open(uri).await.unwrap());
+    let scope = RoaringBitmap::from_iter([0]);
+    let (bounds, coverage) = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &[assigned],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(coverage, scope);
+    let expected = vec![u64::from(RowAddress::new_from_parts(0, 1))];
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), expected);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), expected);
+    // The same missing payload must fail once it is actually assigned.
+    let error = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &RoaringBitmap::from_iter([1]),
+        &[unassigned],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error.find_root(), Error::IO { .. } | Error::NotFound { .. }),
+        "{error}"
+    );
+    let message = error.to_string().to_lowercase();
+    assert!(
+        message.contains("not found")
+            || message.contains("notfound")
+            || message.contains("no such file"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

@@ -166,6 +166,10 @@ pub async fn evaluate_scoped_exact_scalar_filter(
 /// This is a local snapshot-bound primitive. The caller owns global assignment
 /// completeness, worker ownership, result merging and residual evaluation.
 /// Existing exact-only retrieval APIs retain their original contract.
+/// Only assigned segments contribute to search. This does not promise that
+/// metadata discovery is limited to them: native validation may inspect other
+/// segments' metadata. Legacy segments without embedded details can require
+/// object-store existence probes.
 ///
 /// # Example
 ///
@@ -214,6 +218,7 @@ pub async fn evaluate_assigned_scalar_filter(
         )));
     }
 
+    let selected = assigned_segments.iter().copied().collect::<HashSet<_>>();
     let indices = dataset.load_indices().await?;
     let named = indices
         .iter()
@@ -248,6 +253,7 @@ pub async fn evaluate_assigned_scalar_filter(
         })
         .unwrap_or_else(|| field.name.clone());
     let mut assigned_address_domain = None;
+    let committed = named.iter().map(|index| index.uuid).collect::<HashSet<_>>();
     for index in &named {
         if index.keyed_field() != Some(field_id) {
             return Err(Error::invalid_input(format!(
@@ -277,7 +283,7 @@ pub async fn evaluate_assigned_scalar_filter(
                 index.uuid, index.index_version
             )));
         }
-        if assigned_segments.contains(&index.uuid) {
+        if selected.contains(&index.uuid) {
             let address_domain =
                 index_details_are_row_addrs(details.0.as_ref(), index.index_version);
             if assigned_address_domain.is_some_and(|previous| previous != address_domain) {
@@ -289,7 +295,7 @@ pub async fn evaluate_assigned_scalar_filter(
         }
     }
     for uuid in assigned_segments {
-        if !named.iter().any(|index| index.uuid == *uuid) {
+        if !committed.contains(uuid) {
             return Err(Error::invalid_input(format!(
                 "assigned_segments UUID {uuid} is not committed under index '{index_name}' in dataset version {}",
                 dataset.version().version
@@ -338,8 +344,7 @@ pub async fn evaluate_assigned_scalar_filter(
             .map(|index| index.name.clone()),
     );
     let ignored = ignored.into_iter().collect::<Vec<_>>();
-    let selected = assigned_segments.iter().copied().collect::<HashSet<_>>();
-    let (index_expr, scope) = match plan_exact_scalar_filter(
+    let Ok((index_expr, scope)) = plan_exact_scalar_filter(
         dataset,
         expr,
         Some(scope_fragments),
@@ -347,9 +352,8 @@ pub async fn evaluate_assigned_scalar_filter(
         Some(&selected),
     )
     .await?
-    {
-        Ok(plan) => plan,
-        Err(_) => return Ok(unknown_result()),
+    else {
+        return Ok(unknown_result());
     };
     // The existing planner proves complete-predicate, contributor coverage and
     // overlay freshness. Do not equate native bound exactness with those proofs.
