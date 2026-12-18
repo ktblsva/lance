@@ -664,8 +664,8 @@ async fn assigned_scalar_omitted_overlapping_contributor(
     .unwrap()
     .expect("matching live rows must materialize");
     assert_eq!(materialized.num_rows(), expected.num_rows());
-    assert_eq!(materialized["id"], expected["id"]);
-    assert_eq!(materialized[ROW_ID], expected[ROW_ID]);
+    assert_eq!(&materialized["id"], &expected["id"]);
+    assert_eq!(&materialized[ROW_ID], &expected[ROW_ID]);
     assigned_transport_round_trip(&bounds, &coverage);
 }
 
