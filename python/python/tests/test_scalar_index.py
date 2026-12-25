@@ -666,13 +666,13 @@ def test_assigned_scalar_custom_sequence(assigned_scalar_dataset):
                 _assigned_scalar(ds, **{keyword: FiniteSequence(values, failure)})
 
 
-@pytest.mark.parametrize("family", ["NGRAM"])
+@pytest.mark.parametrize("family", ["INVERTED"])
 def test_assigned_scalar_unadmitted_family(tmp_path, family):
     ds = lance.write_dataset(pa.table({"value": ["alpha", "beta", None]}), tmp_path)
     ds.create_scalar_index("value", family, name="value_idx")
     with pytest.raises(
         NotImplementedError,
-        match="B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter",
+        match="B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, and NGram",
     ):
         _assigned_scalar(ds, "value = 'alpha'")
 
@@ -811,6 +811,79 @@ def test_assigned_bloomfilter_pruning_and_nulls(tmp_path):
         _assigned_scalar(
             ds,
             "value = 105",
+            assigned_segments=[
+                next(d for d in ds.describe_indices() if d.name == "value_idx")
+                .segments[0]
+                .uuid
+            ],
+        ),
+    ):
+        assert result.requires_residual and not result.evaluated_fragments
+
+
+def test_assigned_ngram_contains_and_fallback(tmp_path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": range(8),
+                "value": [
+                    "alpha one",
+                    "beta two",
+                    None,
+                    "delta four",
+                    "epsilon five",
+                    "zeta six",
+                    "theta seven",
+                    "omega eight",
+                ],
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    ds = _commit_segmented_scalar_index(ds, "value", "value_idx", "NGRAM")
+    pruned = _assigned_scalar(ds, "contains(value, 'alpha')")
+    assert pruned.requires_residual and not pruned.bounds_are_exact
+    assert pruned.evaluated_fragments == ds.fragment_ids()
+    with pytest.raises(ValueError, match="exact"):
+        pruned.iter_row_addresses()
+    batch = pruned.to_arrow()
+    assert batch.num_rows == 2
+    assert batch["mask_domain"].to_pylist() == [1, 1]
+    assert batch["upper"][0].as_py() is None
+    raw_upper = batch["upper"][1].as_py()
+    assert raw_upper is not None
+    (num_entries,) = struct.unpack_from("<I", raw_upper, 0)
+    offset = 4
+    candidates = []
+    for _ in range(num_entries):
+        fragment_id, bitmap_size = struct.unpack_from("<II", raw_upper, offset)
+        offset += 8
+        if bitmap_size == 0:
+            row_count = ds.get_fragment(fragment_id).count_rows()
+            candidates.extend((fragment_id << 32) | row for row in range(row_count))
+        else:
+            local = Bitmap._from_bytes(raw_upper[offset : offset + bitmap_size])
+            offset += bitmap_size
+            candidates.extend((fragment_id << 32) | row for row in local)
+    assert offset == len(raw_upper)
+    oracle = _assigned_oracle(ds, "contains(value, 'alpha')")
+    assert len(candidates) < 8
+    assert set(oracle).issubset(candidates)
+
+    # Absent trigram returns exact-empty over the full evaluated scope.
+    absent = _assigned_scalar(ds, "contains(value, 'zzz')")
+    assert absent.bounds_are_exact and not absent.requires_residual
+    assert absent.evaluated_fragments == ds.fragment_ids()
+    assert _assigned_addresses(absent) == []
+
+    # Short needle, negation, and partial assignment remain unknown.
+    for result in (
+        _assigned_scalar(ds, "contains(value, 'ab')"),
+        _assigned_scalar(ds, "NOT contains(value, 'alpha')"),
+        _assigned_scalar(
+            ds,
+            "contains(value, 'alpha')",
             assigned_segments=[
                 next(d for d in ds.describe_indices() if d.name == "value_idx")
                 .segments[0]

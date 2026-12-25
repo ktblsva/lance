@@ -1447,6 +1447,170 @@ async fn assigned_bloomfilter_tagged_overlapping_contributors(#[case] delete_mat
 }
 
 #[rstest::rstest]
+#[case::contains(false)]
+#[case::deleted_match(true)]
+#[tokio::test]
+async fn assigned_ngram_tagged_overlapping_contributors(#[case] delete_match: bool) {
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("i", arrow_schema::DataType::Int32, false),
+        arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int32Array::from((0..8).collect::<Vec<_>>())),
+            Arc::new(arrow_array::StringArray::from(vec![
+                Some("alpha one"),
+                Some("target keep"),
+                Some("gamma three"),
+                None,
+                Some("delta four"),
+                Some("epsilon five"),
+                Some("target match"),
+                Some("zeta seven"),
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let original = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(original.len(), 2);
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+    let mut staged = Vec::new();
+    for fragment in original.iter() {
+        staged.push(
+            CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::NGram, &params)
+                .name("text_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("text_idx", "text", staged)
+        .await
+        .unwrap();
+    let stored = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    if delete_match {
+        dataset.delete("i = 6").await.unwrap();
+    }
+    let (transition, destinations) = prepare(&dataset).await;
+    let scope: RoaringBitmap = destinations.iter().map(|f| f.id as u32).collect();
+    assert!(!scope.is_empty() && scope.is_disjoint(&original));
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    install(&mut dataset, content, destinations, false).await;
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    persist_fixture(&mut dataset, indices).await;
+    let derived =
+        crate::index::scalar_logical::load_named_scalar_segments(&dataset, "text", "text_idx")
+            .await
+            .unwrap();
+    assert_eq!(derived.len(), 2);
+    assert!(
+        !derived[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(derived[1].fragment_bitmap.as_ref().unwrap())
+    );
+    let dataset = Arc::new(dataset);
+    let sql = "contains(text, 'target')";
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(arrow_schema::Schema::from(
+        dataset.schema(),
+    )));
+    let expr = planner
+        .optimize_expr(planner.parse_filter(sql).unwrap())
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.filter(sql)
+        .unwrap()
+        .project(&["i"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    let mut expected = oracle[lance_core::ROW_ADDR]
+        .as_primitive::<arrow_array::types::UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), if delete_match { 1 } else { 2 });
+    let universe = dataset
+        .fragments()
+        .iter()
+        .flat_map(|f| {
+            (0..f.physical_rows.unwrap() as u32).map(move |offset| {
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                    f.id as u32,
+                    offset,
+                ))
+            })
+        })
+        .collect::<Vec<_>>();
+    let membership = |mask: &lance_select::RowAddrMask| {
+        universe
+            .iter()
+            .copied()
+            .filter(|a| mask.selected(*a))
+            .collect::<Vec<_>>()
+    };
+    let uuids = stored.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    for assignment in [&uuids[..1], &uuids[1..], uuids.as_slice()] {
+        let (bounds, evaluated) = crate::dataset::retrieval::evaluate_assigned_scalar_filter(
+            &dataset,
+            "text_idx",
+            &expr,
+            &scope,
+            assignment,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounds.domain, lance_select::MaskDomain::RowAddress);
+        assert!(!bounds.is_exact());
+        assert!(membership(&bounds.lower).is_empty());
+        let candidates = membership(&bounds.upper);
+        if assignment.len() == 2 {
+            assert_eq!(evaluated, scope);
+            assert!(expected.iter().all(|addr| candidates.contains(addr)));
+            assert!(candidates.len() < universe.len());
+        } else {
+            assert!(evaluated.is_empty());
+            assert_eq!(candidates, universe);
+        }
+        let batch = bounds
+            .serialize(
+                &evaluated,
+                lance_select::result::IndexExprResultWireFormat::TwoMask,
+            )
+            .unwrap();
+        let (decoded, coverage) = lance_select::IndexExprResult::deserialize(&batch).unwrap();
+        assert_eq!(decoded.lower, bounds.lower);
+        assert_eq!(decoded.upper, bounds.upper);
+        assert_eq!(coverage, evaluated);
+    }
+}
+
+#[rstest::rstest]
 #[case::complete("complete")]
 #[case::missing_segment("missing")]
 #[case::unsupported_version("version")]
