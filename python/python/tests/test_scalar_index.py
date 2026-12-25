@@ -789,16 +789,18 @@ def test_assigned_bloomfilter_pruning_and_nulls(tmp_path):
     assert len(candidates) < 8
     assert set(oracle).issubset(candidates)
 
-    # Standalone IS NULL with modern null bitmap is exact.
-    nulls = _assigned_scalar(ds, "value IS NULL")
-    assert nulls.bounds_are_exact and not nulls.requires_residual
-    assert nulls.evaluated_fragments == ds.fragment_ids()
-    assert _assigned_addresses(nulls) == _assigned_oracle(ds, "value IS NULL")
+    # Standalone IS NULL and IS NOT NULL with modern null bitmap are exact.
+    for sql in ("value IS NULL", "value IS NOT NULL"):
+        nulls = _assigned_scalar(ds, sql)
+        assert nulls.bounds_are_exact and not nulls.requires_residual
+        assert nulls.evaluated_fragments == ds.fragment_ids()
+        assert _assigned_addresses(nulls) == _assigned_oracle(ds, sql)
 
-    # Mixed conjunct with an unindexed filter clamps exact IS NULL to AtMost.
-    mixed = _assigned_scalar(ds, "value IS NULL AND id > 1")
-    assert mixed.requires_residual and not mixed.bounds_are_exact
-    assert mixed.evaluated_fragments == ds.fragment_ids()
+    # Mixed conjuncts with unindexed filters clamp exact null checks to AtMost.
+    for sql in ("value IS NULL AND id > 1", "value IS NOT NULL AND id > 1"):
+        mixed = _assigned_scalar(ds, sql)
+        assert mixed.requires_residual and not mixed.bounds_are_exact
+        assert mixed.evaluated_fragments == ds.fragment_ids()
 
     # Non-null mixed conjunct also stays pruned AtMost over the full scope.
     mixed_eq = _assigned_scalar(ds, "value = 105 AND id > 1")

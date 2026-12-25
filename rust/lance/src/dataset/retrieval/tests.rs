@@ -2339,41 +2339,58 @@ async fn assigned_bloomfilter_nulls_mixed_and_unsupported() {
         .map(|s| s.uuid)
         .collect::<Vec<_>>();
 
-    // Standalone IS NULL with modern null bitmap is exact.
-    let (null_bounds, null_covered) = evaluate_assigned_scalar_filter(
-        &ds,
-        "value_idx",
-        &col("value").is_null(),
-        &scope,
-        &assigned,
-        &[],
-    )
-    .await
-    .unwrap();
-    let oracle_nulls = oracle_addresses(&ds, "value IS NULL").await;
-    assert!(null_bounds.is_exact());
-    assert_eq!(null_covered, scope);
-    assert_eq!(
-        assigned_mask_addresses(&ds, &null_bounds.lower),
-        oracle_nulls
-    );
-    assert_eq!(
-        assigned_mask_addresses(&ds, &null_bounds.upper),
-        oracle_nulls
-    );
+    // Standalone IS NULL and IS NOT NULL with modern null bitmap are exact.
+    for (sql, expr) in [
+        ("value IS NULL", col("value").is_null()),
+        ("value IS NOT NULL", col("value").is_not_null()),
+    ] {
+        let (null_bounds, null_covered) =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        let oracle_nulls = oracle_addresses(&ds, sql).await;
+        assert!(null_bounds.is_exact(), "{sql}");
+        assert_eq!(null_covered, scope, "{sql}");
+        assert_eq!(
+            assigned_mask_addresses(&ds, &null_bounds.lower),
+            oracle_nulls,
+            "{sql}"
+        );
+        assert_eq!(
+            assigned_mask_addresses(&ds, &null_bounds.upper),
+            oracle_nulls,
+            "{sql}"
+        );
+    }
 
-    // Mixed conjunct with unindexed filter must clamp exact IS NULL to AtMost.
-    let mixed = col("value").is_null().and(col("id").gt(lit(1i32)));
-    let (mixed_bounds, mixed_covered) =
-        evaluate_assigned_scalar_filter(&ds, "value_idx", &mixed, &scope, &assigned, &[])
-            .await
-            .unwrap();
-    assert!(!mixed_bounds.is_exact());
-    assert_eq!(mixed_covered, scope);
-    assert!(assigned_mask_addresses(&ds, &mixed_bounds.lower).is_empty());
-    let oracle_mixed = oracle_addresses(&ds, "value IS NULL AND id > 1").await;
-    let mixed_candidates = assigned_mask_addresses(&ds, &mixed_bounds.upper);
-    assert!(oracle_mixed.iter().all(|a| mixed_candidates.contains(a)));
+    // Mixed conjuncts with unindexed filters must clamp exact IS NULL / IS NOT NULL to AtMost.
+    for (sql, mixed) in [
+        (
+            "value IS NULL AND id > 1",
+            col("value").is_null().and(col("id").gt(lit(1i32))),
+        ),
+        (
+            "value IS NOT NULL AND id > 1",
+            col("value").is_not_null().and(col("id").gt(lit(1i32))),
+        ),
+    ] {
+        let (mixed_bounds, mixed_covered) =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &mixed, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        assert!(!mixed_bounds.is_exact(), "{sql}");
+        assert_eq!(mixed_covered, scope, "{sql}");
+        assert!(
+            assigned_mask_addresses(&ds, &mixed_bounds.lower).is_empty(),
+            "{sql}"
+        );
+        let oracle_mixed = oracle_addresses(&ds, sql).await;
+        let mixed_candidates = assigned_mask_addresses(&ds, &mixed_bounds.upper);
+        assert!(
+            oracle_mixed.iter().all(|a| mixed_candidates.contains(a)),
+            "{sql}"
+        );
+    }
 
     // Non-null mixed conjunct also stays pruned AtMost over the full scope.
     let mixed_eq = col("value").eq(lit(10i32)).and(col("id").gt(lit(0i32)));
@@ -2393,11 +2410,10 @@ async fn assigned_bloomfilter_nulls_mixed_and_unsupported() {
             .all(|a| mixed_eq_candidates.contains(a))
     );
 
-    // Unsupported predicates (range, NOT, IS NOT NULL, OR unindexed) remain unknown.
+    // Unsupported predicates (range, NOT, OR unindexed) remain unknown.
     for expr in [
         col("value").gt(lit(10i32)),
         col("value").not_eq(lit(10i32)),
-        col("value").is_not_null(),
         col("value").eq(lit(10i32)).or(col("id").gt(lit(1i32))),
     ] {
         let result =
@@ -2547,6 +2563,37 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
         writer.write_record_batch(rows).await.unwrap();
         writer.finish().await.unwrap();
     }
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    for index in &mut indices {
+        if index.name == "value_idx" {
+            index.index_details = Some(Arc::new(
+                prost_types::Any::from_msg(&lance_index::pb::BloomFilterIndexDetails {
+                    has_null_bitmap: None,
+                })
+                .unwrap(),
+            ));
+        }
+    }
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds.checkout_version(loc.version).await.unwrap());
     let scope = ds.fragment_bitmap().as_ref().clone();
     let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
     let (bounds, covered) = evaluate_assigned_scalar_filter(
@@ -2568,6 +2615,19 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
     assert_eq!(oracle.len(), 1);
     assert!(oracle.iter().all(|a| candidates.contains(a)));
     assert!(candidates.len() < 4);
+
+    // Without has_null_bitmap, IS NOT NULL must stay conservative unknown.
+    let not_null = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &col("value").is_not_null(),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &not_null);
 }
 
 #[tokio::test]

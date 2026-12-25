@@ -139,8 +139,8 @@ pub async fn evaluate_scoped_exact_scalar_filter(
 /// than whole-list equality. ZoneMap and BloomFilter indices are also
 /// supported with conservative bounds: supported pruning predicates and mixed
 /// conjuncts return `AtMost` live candidates with `evaluated_fragments == scope`
-/// (requiring residual evaluation), while standalone `IS NULL` (and ZoneMap
-/// `IS NOT NULL`) without residual conjuncts stay exact when the index stores
+/// (requiring residual evaluation), while standalone `IS NULL` and
+/// `IS NOT NULL` without residual conjuncts stay exact when the index stores
 /// a null bitmap.
 /// Floating-point key and list-item predicates use the shared planner's
 /// normalization before index planning, including comparisons involving signed
