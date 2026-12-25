@@ -2555,6 +2555,7 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
             .await
             .unwrap();
         let mut legacy_schema = arrow_schema::Schema::from(reader.schema());
+        drop(reader);
         assert!(legacy_schema.metadata.remove("null_bitmap").is_some());
         let mut writer = store
             .new_index_file(BLOOMFILTER_FILENAME, Arc::new(legacy_schema))
@@ -2570,6 +2571,7 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
         .clone();
     for index in &mut indices {
         if index.name == "value_idx" {
+            index.files = None;
             index.index_details = Some(Arc::new(
                 prost_types::Any::from_msg(&lance_index::pb::BloomFilterIndexDetails {
                     has_null_bitmap: None,
