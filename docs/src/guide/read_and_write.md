@@ -2253,10 +2253,11 @@ native reconstruction checks, not total heap, candidate batches or tie replay.
 
 External engines can evaluate a SQL predicate over explicitly assigned segments
 of one logical scalar index without executing a complete scan. The supported
-families are B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter. B-tree,
-Bitmap, and LabelList require a complete exact native index plan; ZoneMap and
-BloomFilter return conservative pruning bounds (and exact standalone `IS NULL`,
-plus ZoneMap `IS NOT NULL`, when a null bitmap is stored). Segment assignment
+families are B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, and NGram.
+B-tree, Bitmap, and LabelList require a complete exact native index plan;
+ZoneMap, BloomFilter, and NGram return conservative pruning bounds (and exact
+standalone `IS NULL`, plus ZoneMap `IS NOT NULL`, when a null bitmap is stored,
+and exact-empty for absent NGram trigrams). Segment assignment
 and output fragment scope are
 separate: disjoint UUID lists do not establish disjoint row ownership, and every
 contributor to an evaluated fragment may be required.
@@ -2383,17 +2384,19 @@ Boolean combinations (`AND`, `OR`, `NOT`) over non-nested `List` or
 and unsupported expressions return conservative unknown bounds requiring
 residual evaluation. Partial contributor assignments likewise remain unknown.
 
-ZoneMap and BloomFilter use the same API and return pruned `AtMost` candidate
-bounds with `evaluated_fragments == scope_fragments` and
+ZoneMap, BloomFilter, and NGram use the same API and return pruned `AtMost`
+candidate bounds with `evaluated_fragments == scope_fragments` and
 `requires_residual == True` when contributor coverage and overlays are valid.
 When an index stores a null bitmap, standalone `IS NULL` (and ZoneMap
-`IS NOT NULL`) predicates return exact bounds; mixed conjuncts with unindexed
-filters clamp to `AtMost` so unverified rows are never returned as exact
-matches; external engines must recheck the full predicate against the candidate
-rows to filter out false positives. Unsupported predicates (such as ranges on
-BloomFilter, disjunctions with unindexed filters, and `NOT` over non-exact
-predicates) return conservative unknown bounds (`evaluated_fragments` empty).
-Other conservative scalar families remain unsupported by this operation.
+`IS NOT NULL`) predicates return exact bounds; absent NGram trigrams return
+exact-empty; mixed conjuncts with unindexed filters clamp to `AtMost` so
+unverified rows are never returned as exact matches; external engines must
+recheck the full predicate against the candidate rows to filter out false
+positives. Unsupported predicates (such as ranges on BloomFilter, needles
+shorter than three characters on NGram, disjunctions with unindexed filters, and
+`NOT` over non-exact predicates) return conservative unknown bounds
+(`evaluated_fragments` empty). Other conservative scalar families remain
+unsupported by this operation.
 
 `ScalarIndexEvaluation` retains native lower/upper membership bounds and index
 evaluation coverage. Its `Bitmap` scope/coverage properties are independent COW

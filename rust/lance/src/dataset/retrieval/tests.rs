@@ -337,7 +337,7 @@ async fn assigned_scalar_empty_states(
 }
 
 #[rstest]
-#[case::ngram(IndexType::NGram, lance_index::scalar::BuiltinIndexType::NGram)]
+#[case::inverted(IndexType::Inverted, lance_index::scalar::BuiltinIndexType::Inverted)]
 #[tokio::test]
 async fn assigned_scalar_rejects_other_families(
     #[case] index_type: IndexType,
@@ -377,7 +377,7 @@ async fn assigned_scalar_rejects_other_families(
     assert!(
         error
             .to_string()
-            .contains("only B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter"),
+            .contains("only B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, and NGram"),
         "{error}"
     );
 }
@@ -2596,7 +2596,234 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
     let oracle = oracle_addresses(&ds, "value IS NULL").await;
     assert_eq!(oracle.len(), 1);
     assert!(oracle.iter().all(|a| candidates.contains(a)));
+    // Without has_null_bitmap, verify the legacy BloomFilter path stays intact.
     assert!(candidates.len() < 4);
+}
+
+async fn write_segmented_ngram(
+    batch: RecordBatch,
+    max_rows_per_file: usize,
+    stable_row_ids: bool,
+) -> Arc<Dataset> {
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["value"], IndexType::NGram, &params)
+                .name("value_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    Arc::new(ds)
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_ngram_contains_regex_and_exact_empty(
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        (
+            "value",
+            Utf8,
+            [
+                Some("alpha one"),
+                Some("beta two"),
+                None,
+                Some("delta four"),
+                Some("epsilon five"),
+                Some("zeta six")
+            ]
+        )
+    )
+    .unwrap();
+    let ds = write_segmented_ngram(batch, 2, stable_row_ids).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+
+    for sql in [
+        "contains(value, 'alpha')",
+        "regexp_like(value, '.*delta.*')",
+        "contains(value, 'alpha') AND id > 0",
+    ] {
+        let expr = parse_assigned_expr(&ds, sql);
+        let (bounds, covered) =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        assert!(!bounds.is_exact(), "{sql}");
+        assert_eq!(bounds.domain, MaskDomain::RowAddress, "{sql}");
+        assert_eq!(covered, scope, "{sql}");
+        assert!(
+            assigned_mask_addresses(&ds, &bounds.lower).is_empty(),
+            "{sql}"
+        );
+        let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+        assert!(candidates.len() < 6, "{sql}: candidates={candidates:?}");
+        let oracle = oracle_addresses(&ds, sql).await;
+        assert!(
+            oracle.iter().all(|addr| candidates.contains(addr)),
+            "{sql}: oracle={oracle:?} candidates={candidates:?}"
+        );
+        assigned_transport_round_trip(&bounds, &covered);
+    }
+
+    // Absent trigram returns exact-empty over the full evaluated scope.
+    let absent_expr = parse_assigned_expr(&ds, "contains(value, 'zzz')");
+    let (absent_bounds, absent_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &absent_expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(absent_bounds.is_exact());
+    assert_eq!(absent_bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(absent_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &absent_bounds.lower).is_empty());
+    assert!(assigned_mask_addresses(&ds, &absent_bounds.upper).is_empty());
+    assigned_transport_round_trip(&absent_bounds, &absent_covered);
+
+    // Mixed conjunct with absent trigram clamps exact-empty to AtMost(empty).
+    let mixed_absent = parse_assigned_expr(&ds, "contains(value, 'zzz') AND id > 0");
+    let (mixed_bounds, mixed_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &mixed_absent, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!mixed_bounds.is_exact());
+    assert_eq!(mixed_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &mixed_bounds.lower).is_empty());
+    assert!(assigned_mask_addresses(&ds, &mixed_bounds.upper).is_empty());
+}
+
+#[tokio::test]
+async fn assigned_ngram_unsupported_and_partial() {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        (
+            "value",
+            Utf8,
+            [Some("alpha"), Some("beta"), None, Some("gamma")]
+        )
+    )
+    .unwrap();
+    let ds = write_segmented_ngram(batch, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+
+    for sql in [
+        "contains(value, 'ab')",
+        "contains(value, '日本')",
+        "contains(value, '')",
+        "regexp_like(value, 'a.b')",
+        "NOT contains(value, 'alpha')",
+        "value = 'alpha'",
+        "value IS NULL",
+        "contains(value, 'alpha') OR id > 1",
+    ] {
+        let expr = parse_assigned_expr(&ds, sql);
+        let result =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        assert_assigned_unknown(&ds, &scope, &result);
+    }
+
+    // 3-char punctuation needle passes parser width check, yields zero tokens
+    // under AlphaNumOnlyFilter, and returns AtLeast(empty) -> full live scope.
+    let punct_expr = parse_assigned_expr(&ds, "contains(value, '---')");
+    let (punct_bounds, punct_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &punct_expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!punct_bounds.is_exact());
+    assert_eq!(punct_bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(punct_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &punct_bounds.lower).is_empty());
+    assert_eq!(assigned_mask_addresses(&ds, &punct_bounds.upper).len(), 4);
+
+    let partial = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, "contains(value, 'alpha')"),
+        &scope,
+        &assigned[..1],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &partial);
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_ngram_rejects_future_v2(#[values(false, true)] empty_scope: bool) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Utf8, ["alpha", "beta", "gamma", "delta"])
+    )
+    .unwrap();
+    let ds = write_segmented_ngram(batch, 2, false).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices[0].index_version = 2;
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(ds.checkout_version(loc.version).await.unwrap());
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        mutated.fragment_bitmap().as_ref().clone()
+    };
+    let expr = parse_assigned_expr(&mutated, "contains(value, 'alpha')");
+    let err = evaluate_assigned_scalar_filter(&mutated, "value_idx", &expr, &scope, &[], &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
 }
 
 #[tokio::test]
