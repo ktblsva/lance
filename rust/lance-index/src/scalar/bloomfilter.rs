@@ -760,6 +760,8 @@ impl ScalarIndex for BloomFilterIndex {
             merged
         });
 
+        let has_null_bitmap = merged_null_rows.is_some();
+
         // Write the combined zones back to storage
         let mut builder = BloomFilterIndexBuilder::try_new(params)?;
         builder.blocks = updated_blocks;
@@ -767,7 +769,7 @@ impl ScalarIndex for BloomFilterIndex {
         let files = builder.write_index(dest_store).await?;
 
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pb::BloomFilterIndexDetails::default())?,
+            index_details: bloom_filter_index_details(has_null_bitmap)?,
             index_version: BLOOMFILTER_INDEX_VERSION,
             files,
         })
@@ -1109,10 +1111,11 @@ async fn merge_bloomfilter_segments(
     };
 
     if new_data.is_none()
-        && let Some(files) = try_stream_ordered_merge(source_indices, &params, dest_store).await?
+        && let Some((files, has_null_bitmap)) =
+            try_stream_ordered_merge(source_indices, &params, dest_store).await?
     {
         return Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pb::BloomFilterIndexDetails::default())?,
+            index_details: bloom_filter_index_details(has_null_bitmap)?,
             index_version: BLOOMFILTER_INDEX_VERSION,
             files,
         });
@@ -1245,7 +1248,7 @@ async fn merge_bloomfilter_segments(
     let files = builder.write_index(dest_store).await?;
 
     Ok(CreatedIndex {
-        index_details: prost_types::Any::from_msg(&pb::BloomFilterIndexDetails::default())?,
+        index_details: bloom_filter_index_details(!has_missing_null_bitmap)?,
         index_version: BLOOMFILTER_INDEX_VERSION,
         files,
     })
@@ -1297,7 +1300,7 @@ async fn try_stream_ordered_merge(
     source_indices: &[(&BloomFilterIndex, &RoaringBitmap)],
     params: &BloomFilterIndexBuilderParams,
     dest_store: &dyn IndexStore,
-) -> Result<Option<Vec<IndexFile>>> {
+) -> Result<Option<(Vec<IndexFile>, bool)>> {
     const TARGET_BATCH_BYTES: usize = 8 * 1024 * 1024;
     let mut candidates = Vec::with_capacity(source_indices.len());
     for (source, fragments) in source_indices {
@@ -1415,7 +1418,7 @@ async fn try_stream_ordered_merge(
     let file = writer
         .finish((!has_missing_null_bitmap).then_some(null_rows))
         .await?;
-    Ok(Some(vec![file]))
+    Ok(Some((vec![file], !has_missing_null_bitmap)))
 }
 
 fn default_number_of_items() -> u64 {
@@ -2166,12 +2169,18 @@ impl BasicTrainer for BloomFilterIndexPlugin {
         )
         .await?;
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pb::BloomFilterIndexDetails::default())
-                .unwrap(),
+            index_details: bloom_filter_index_details(true).unwrap(),
             index_version: BLOOMFILTER_INDEX_VERSION,
             files,
         })
     }
+}
+
+fn bloom_filter_index_details(has_null_bitmap: bool) -> Result<prost_types::Any> {
+    prost_types::Any::from_msg(&pb::BloomFilterIndexDetails {
+        has_null_bitmap: Some(has_null_bitmap),
+    })
+    .map_err(|e| Error::internal(format!("failed to encode BloomFilterIndexDetails: {e}")))
 }
 
 #[async_trait]
@@ -2215,13 +2224,20 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
     fn new_query_parser(
         &self,
         index_name: String,
-        _index_details: &prost_types::Any,
+        index_details: &prost_types::Any,
     ) -> Option<Box<dyn ScalarQueryParser>> {
-        Some(Box::new(BloomFilterQueryParser::new(
-            index_name,
-            self.name().to_string(),
-            true,
-        )))
+        let has_null_bitmap = index_details
+            .to_msg::<pb::BloomFilterIndexDetails>()
+            .ok()
+            .and_then(|d| d.has_null_bitmap)
+            .unwrap_or(false);
+        let parser = BloomFilterQueryParser::new(index_name, self.name().to_string(), true);
+        let parser = if has_null_bitmap {
+            parser.with_exact_null_tracking()
+        } else {
+            parser
+        };
+        Some(Box::new(parser))
     }
 
     async fn load_index(

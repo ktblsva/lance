@@ -1499,8 +1499,8 @@ class LanceDataset(pa.dataset.Dataset):
             ``array_has_any``, and ``array_has_all``), not whole-list equality.
             ZoneMap and BloomFilter return conservative ``AtMost`` candidate
             bounds (requiring residual evaluation) for pruning predicates and
-            mixed conjuncts, and exact bounds for standalone ``IS NULL`` (plus
-            ZoneMap ``IS NOT NULL``) when the index stores a null bitmap. Other
+            mixed conjuncts, and exact bounds for standalone ``IS NULL`` /
+            ``IS NOT NULL`` when the index stores a null bitmap. Other
             families remain unsupported.
         expected_snapshot_identity : str
             Trusted immutable identity, required to match this handle. Numeric

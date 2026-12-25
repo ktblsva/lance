@@ -1041,6 +1041,7 @@ pub struct BloomFilterQueryParser {
     index_name: String,
     index_type: String,
     needs_recheck: bool,
+    is_null_needs_recheck: bool,
 }
 
 impl BloomFilterQueryParser {
@@ -1049,7 +1050,16 @@ impl BloomFilterQueryParser {
             index_name,
             index_type,
             needs_recheck,
+            is_null_needs_recheck: needs_recheck,
         }
+    }
+
+    /// Mark IS NULL as exact so that IS NOT NULL can be served by the index
+    /// without a post-filter. Use this when the index tracks null row addresses
+    /// precisely (e.g. a bloom filter with a null bitmap).
+    pub fn with_exact_null_tracking(mut self) -> Self {
+        self.is_null_needs_recheck = false;
+        self
     }
 }
 
@@ -1091,7 +1101,7 @@ impl ScalarQueryParser for BloomFilterQueryParser {
             self.index_name.clone(),
             self.index_type.clone(),
             Arc::new(BloomFilterQuery::IsNull()),
-            self.needs_recheck,
+            self.is_null_needs_recheck,
         ))
     }
 
