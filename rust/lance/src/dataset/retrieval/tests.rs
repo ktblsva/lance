@@ -2375,6 +2375,24 @@ async fn assigned_bloomfilter_nulls_mixed_and_unsupported() {
     let mixed_candidates = assigned_mask_addresses(&ds, &mixed_bounds.upper);
     assert!(oracle_mixed.iter().all(|a| mixed_candidates.contains(a)));
 
+    // Non-null mixed conjunct also stays pruned AtMost over the full scope.
+    let mixed_eq = col("value").eq(lit(10i32)).and(col("id").gt(lit(0i32)));
+    let (mixed_eq_bounds, mixed_eq_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &mixed_eq, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!mixed_eq_bounds.is_exact());
+    assert_eq!(mixed_eq_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &mixed_eq_bounds.lower).is_empty());
+    let oracle_mixed_eq = oracle_addresses(&ds, "value = 10 AND id > 0").await;
+    let mixed_eq_candidates = assigned_mask_addresses(&ds, &mixed_eq_bounds.upper);
+    assert!(mixed_eq_candidates.len() < 4);
+    assert!(
+        oracle_mixed_eq
+            .iter()
+            .all(|a| mixed_eq_candidates.contains(a))
+    );
+
     // Unsupported predicates (range, NOT, IS NOT NULL, OR unindexed) remain unknown.
     for expr in [
         col("value").gt(lit(10i32)),
@@ -2447,6 +2465,109 @@ async fn assigned_bloomfilter_float_signed_zero(#[case] probe: f64) {
         oracle.iter().all(|a| candidates.contains(a)),
         "probe={probe:?}: oracle={oracle:?} candidates={candidates:?}"
     );
+}
+
+#[rstest]
+#[case::eq("value = 'beta'", col("value").eq(lit("beta")))]
+#[case::in_list(
+    "value IN ('alpha', 'delta')",
+    col("value").in_list(vec![lit("alpha"), lit("delta")], false)
+)]
+#[case::absent("value = 'missing'", col("value").eq(lit("missing")))]
+#[tokio::test]
+async fn assigned_bloomfilter_utf8_eq_and_in(
+    #[case] sql: &str,
+    #[case] expr: datafusion_expr::Expr,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        (
+            "value",
+            Utf8,
+            ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+        )
+    )
+    .unwrap();
+    let ds = write_segmented_bloomfilter(batch, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!bounds.is_exact(), "{sql}");
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(covered, scope);
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(candidates.len() < 6, "{sql}: candidates={candidates:?}");
+    let oracle = oracle_addresses(&ds, sql).await;
+    assert!(
+        oracle.iter().all(|addr| candidates.contains(addr)),
+        "{sql}: oracle={oracle:?} candidates={candidates:?}"
+    );
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[tokio::test]
+async fn assigned_bloomfilter_legacy_no_null_bitmap() {
+    use lance_index::scalar::{
+        IndexStore, bloomfilter::BLOOMFILTER_FILENAME, lance_format::LanceIndexStore,
+    };
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [None, Some(10), Some(20), Some(30)])
+    )
+    .unwrap();
+    let ds = write_segmented_bloomfilter(batch, 2, false).await;
+    let segments = ds.load_indices_by_name("value_idx").await.unwrap();
+    for seg in &segments {
+        let store = LanceIndexStore::new(
+            ds.table_state.storage.clone(),
+            ds.indices_dir().join(seg.uuid.to_string()),
+            Arc::new(lance_core::cache::LanceCache::no_cache()),
+        );
+        let reader = store.open_index_file(BLOOMFILTER_FILENAME).await.unwrap();
+        let rows = reader
+            .read_record_batch(0, reader.num_rows() as u64)
+            .await
+            .unwrap();
+        let mut legacy_schema = arrow_schema::Schema::from(reader.schema());
+        assert!(legacy_schema.metadata.remove("null_bitmap").is_some());
+        let mut writer = store
+            .new_index_file(BLOOMFILTER_FILENAME, Arc::new(legacy_schema))
+            .await
+            .unwrap();
+        writer.write_record_batch(rows).await.unwrap();
+        writer.finish().await.unwrap();
+    }
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &col("value").is_null(),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!bounds.is_exact());
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(covered, scope);
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    let oracle = oracle_addresses(&ds, "value IS NULL").await;
+    assert_eq!(oracle.len(), 1);
+    assert!(oracle.iter().all(|a| candidates.contains(a)));
+    assert!(candidates.len() < 4);
 }
 
 #[tokio::test]

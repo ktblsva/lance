@@ -800,6 +800,11 @@ def test_assigned_bloomfilter_pruning_and_nulls(tmp_path):
     assert mixed.requires_residual and not mixed.bounds_are_exact
     assert mixed.evaluated_fragments == ds.fragment_ids()
 
+    # Non-null mixed conjunct also stays pruned AtMost over the full scope.
+    mixed_eq = _assigned_scalar(ds, "value = 105 AND id > 1")
+    assert mixed_eq.requires_residual and not mixed_eq.bounds_are_exact
+    assert mixed_eq.evaluated_fragments == ds.fragment_ids()
+
     # Unsupported range predicate and partial assignment remain unknown.
     for result in (
         _assigned_scalar(ds, "value > 100"),
